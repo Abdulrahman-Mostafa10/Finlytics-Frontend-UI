@@ -1,0 +1,131 @@
+# azure-pipelines.yml (FRONTEND via NGINX Ingress; indentation-safe)
+trigger:
+- develop
+pr: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  # Registry / image
+  acrLoginServer: 'finlyticsregistry.azurecr.io'
+  acrUser: 'FinlyticsRegistry'
+  imageRepository: 'frontend'
+  dockerfilePath: 'dev.Dockerfile'
+  buildContext: '.'
+  imageTag: '$(Build.BuildId)'
+
+  # Azure / AKS
+  resourceGroup: 'Finlytics'
+  aksCluster: 'Finlytics-Cluster'
+  k8sNamespace: 'default'
+  subscriptionId: '39b5a371-1d5a-4704-9ba6-f7b431ac6725'
+
+  # Names
+  deploymentName: 'frontend-v1'
+  serviceName: 'frontend-v1'
+
+  # Frontend → Backend base URL (same-origin through Ingress)
+  backendApiUrl: ''
+
+stages:
+# -------------------------------
+# 1) Build & Push Docker Image
+# -------------------------------
+- stage: BuildAndPush
+  displayName: Build & Push Frontend
+  jobs:
+  - job: BuildPush
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+
+    - script: |
+        set -e
+        docker --version
+        docker info --format '{{.OSType}}' | xargs echo "Docker is running in container mode:"
+      displayName: 'Docker info'
+
+    - script: |
+        set -e
+        echo "$acrPassword" | docker login "$acrLoginServer" --username "$acrUser" --password-stdin
+
+        docker build \
+          -f "$dockerfilePath" \
+          --build-arg "VITE_BASE_URL=$(backendApiUrl)" \
+          -t "$acrLoginServer/$imageRepository:latest" \
+          -t "$acrLoginServer/$imageRepository:$imageTag" \
+          "$buildContext"
+
+        docker push "$acrLoginServer/$imageRepository:latest"
+        docker push "$acrLoginServer/$imageRepository:$imageTag"
+
+        docker logout "$acrLoginServer"
+      displayName: 'Build & Push Docker image'
+      env:
+        acrLoginServer: $(acrLoginServer)
+        acrUser: $(acrUser)
+        acrPassword: $(acrPassword)
+        dockerfilePath: $(dockerfilePath)
+        imageRepository: $(imageRepository)
+        imageTag: $(imageTag)
+        buildContext: $(buildContext)
+        backendApiUrl: $(backendApiUrl)
+
+# -------------------------------
+# 2) Deploy to AKS (ClusterIP svc)
+# -------------------------------
+- stage: Deploy
+  displayName: Deploy Frontend to AKS
+  dependsOn: BuildAndPush
+  jobs:
+  - job: Apply
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+
+    - task: AzureCLI@2
+      displayName: 'Create/Update deployment & ClusterIP service (frontend)'
+      inputs:
+        azureSubscription: 'Finlytics-RM'
+        addSpnToEnvironment: true
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+          az account set --subscription "$(subscriptionId)"
+
+          img="$(acrLoginServer)/$(imageRepository):$(Build.BuildId)"
+          ns="$(k8sNamespace)"
+          dep="$(deploymentName)"
+          svc="$(serviceName)"
+
+          # 1) Create Deployment only if missing (avoid overwriting existing spec)
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl get deploy $dep -n $ns >/dev/null 2>&1 || kubectl create deployment $dep --image=$img -n $ns --port=3000"
+
+          # 2) Set image (wildcard avoids container-name mismatch)
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl set image deployment/$dep *=${img} -n $ns"
+
+          # 3) Service as ClusterIP (port 80 -> targetPort 3000)
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl get svc $svc -n $ns -o jsonpath='{.spec.type}' | grep -qi LoadBalancer && kubectl patch svc $svc -n $ns -p '{\"spec\":{\"type\":\"ClusterIP\"}}' || true"
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl get svc $svc -n $ns >/dev/null 2>&1 || kubectl expose deploy/$dep -n $ns --name=$svc --type=ClusterIP --port 80 --target-port 3000"
+
+          # 4) Rollout + show
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command "kubectl rollout restart deploy/$dep -n $ns"
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl rollout status deploy/$dep -n $ns --timeout=180s || echo rollout-may-still-be-progressing"
+          az aks command invoke -g "$(resourceGroup)" -n "$(aksCluster)" --command \
+            "kubectl get deploy/$dep svc/$svc -n $ns -o wide"
+      env:
+        subscriptionId: $(subscriptionId)
+        resourceGroup: $(resourceGroup)
+        aksCluster: $(aksCluster)
+        k8sNamespace: $(k8sNamespace)
+        deploymentName: $(deploymentName)
+        serviceName: $(serviceName)
